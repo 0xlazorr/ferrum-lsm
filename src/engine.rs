@@ -9,7 +9,21 @@ use thiserror::Error;
 use crate::compaction::Compactor;
 use crate::memtable::{MemTable, ValueEntry};
 use crate::sstable::{SSTableReader, SSTableWriter};
-use crate::wal::{WalEntry, WalRecordType, WalWriter};
+use crate::wal::{WalRecordType, WalWriter};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemTableState {
+    Active,
+    Flushing,
+    Flushed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionState {
+    Idle,
+    Compacting,
+    Complete,
+}
 
 #[derive(Error, Debug)]
 pub enum DBError {
@@ -39,9 +53,11 @@ impl Default for Config {
 pub struct FerrumDB {
     config: Config,
     memtable: Arc<RwLock<MemTable>>,
+    imm_memtable: Arc<RwLock<Option<Arc<MemTable>>>>,
     wal: Arc<RwLock<WalWriter>>,
     sstables: Arc<RwLock<Vec<PathBuf>>>,
     next_sst_id: AtomicU64,
+    compaction_state: Arc<RwLock<CompactionState>>,
 }
 
 impl FerrumDB {
@@ -80,9 +96,11 @@ impl FerrumDB {
         Ok(Self {
             config,
             memtable: Arc::new(RwLock::new(mem)),
+            imm_memtable: Arc::new(RwLock::new(None)),
             wal: Arc::new(RwLock::new(wal)),
             sstables: Arc::new(RwLock::new(ssts)),
             next_sst_id: AtomicU64::new(max_id + 1),
+            compaction_state: Arc::new(RwLock::new(CompactionState::Idle)),
         })
     }
 
@@ -121,7 +139,17 @@ impl FerrumDB {
             };
         }
 
-        // 2. Check SSTables from newest to oldest
+        // 2. Check immutable MemTable currently flushing (eliminates flush read-invisibility data leak)
+        if let Some(imm) = self.imm_memtable.read().as_ref() {
+            if let Some(entry) = imm.get(key) {
+                return match entry {
+                    ValueEntry::Value(v) => Ok(Some(v.clone())),
+                    ValueEntry::Tombstone => Ok(None),
+                };
+            }
+        }
+
+        // 3. Check SSTables from newest to oldest
         let ssts = self.sstables.read().clone();
         for sst_path in ssts.iter().rev() {
             if let Ok(reader) = SSTableReader::open(sst_path) {
@@ -143,10 +171,12 @@ impl FerrumDB {
             return Ok(());
         }
 
-        let old_mem = std::mem::replace(&mut *mem_guard, MemTable::new());
+        // Transition: Active MemTable -> Immutable MemTable (Flushing)
+        let old_mem = Arc::new(std::mem::replace(&mut *mem_guard, MemTable::new()));
+        *self.imm_memtable.write() = Some(Arc::clone(&old_mem));
         drop(mem_guard);
 
-        let entries: Vec<(Vec<u8>, ValueEntry)> = old_mem.drain_all().into_iter().collect();
+        let entries: Vec<(Vec<u8>, ValueEntry)> = old_mem.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         let sst_id = self.next_sst_id.fetch_add(1, Ordering::SeqCst);
         let sst_path = self.config.data_dir.join(format!("table_{:06}.sst", sst_id));
 
@@ -158,6 +188,9 @@ impl FerrumDB {
         let _ = fs::remove_file(&wal_path);
         *self.wal.write() = WalWriter::open(&wal_path)?;
 
+        // Transition: Immutable MemTable -> Flushed (cleared from memory)
+        *self.imm_memtable.write() = None;
+
         // Auto trigger compaction if tables exceed threshold
         if self.sstables.read().len() >= 4 {
             let _ = self.trigger_compaction();
@@ -166,11 +199,17 @@ impl FerrumDB {
         Ok(())
     }
 
+    pub fn compaction_state(&self) -> CompactionState {
+        *self.compaction_state.read()
+    }
+
     pub fn trigger_compaction(&self) -> Result<(), DBError> {
         let mut ssts_guard = self.sstables.write();
         if ssts_guard.len() < 2 {
             return Ok(());
         }
+
+        *self.compaction_state.write() = CompactionState::Compacting;
 
         let to_compact = ssts_guard.clone();
         let new_id = self.next_sst_id.fetch_add(1, Ordering::SeqCst);
@@ -178,6 +217,9 @@ impl FerrumDB {
 
         Compactor::compact(&to_compact, &compacted_path, true)?;
         *ssts_guard = vec![compacted_path];
+
+        *self.compaction_state.write() = CompactionState::Complete;
+        *self.compaction_state.write() = CompactionState::Idle;
         Ok(())
     }
 }
