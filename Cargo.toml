@@ -2,7 +2,7 @@
 name = "ferrum-lsm"
 version = "0.1.0"
 edition = "2021"
-authors = ["Lazarus Ebi <lazorronchain@gmail.com>"]
+authors = ["Lazarus Ebi <lazarusebi111@gmail.com>"]
 description = "High-performance Log-Structured Merge-Tree (LSM) Key-Value Storage Engine in Rust"
 license = "MIT"
 
